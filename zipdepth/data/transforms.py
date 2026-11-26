@@ -1,4 +1,3 @@
-import math
 import numpy as np
 import contextlib
 
@@ -11,7 +10,6 @@ if not hasattr(np, '_no_nep50_warning'):
 import albumentations as A
 from typing import Tuple, Optional
 import cv2
-import torch
 cv2.setNumThreads(0)
 
 
@@ -79,40 +77,3 @@ def get_train_transforms(height: int = 512, width: int = 512, color_jitter_p: fl
         additional_targets={'mask': 'mask'},
     )
     return AlbumentationsWrapper(transforms)
-
-
-def apply_depth_cutmix(images, depth, p=0.5, alpha=1.0):
-    """Apply batch-level CutMix consistently to RGB images and depth maps.
-
-    Expects `images` with shape [B, C, H, W] and `depth` with shape [B, 1, H, W]
-    or [B, H, W] on the same device.
-    """
-    batch_size = images.size(0)
-    if batch_size < 2 or p <= 0.0 or torch.rand(1).item() >= p:
-        return images, depth
-
-    _, _, height, width = images.shape
-    lam = float(np.random.beta(alpha, alpha)) if alpha > 0.0 else 1.0
-    cut_ratio = math.sqrt(max(0.0, 1.0 - lam))
-    cut_w = max(1, int(width * cut_ratio))
-    cut_h = max(1, int(height * cut_ratio))
-
-    cx = int(torch.randint(0, width, (1,)).item())
-    cy = int(torch.randint(0, height, (1,)).item())
-    x1 = max(0, cx - cut_w // 2)
-    x2 = min(width, cx + cut_w // 2)
-    y1 = max(0, cy - cut_h // 2)
-    y2 = min(height, cy + cut_h // 2)
-
-    if x2 <= x1 or y2 <= y1:
-        return images, depth
-
-    perm = torch.randperm(batch_size, device=images.device)
-    mixed_images = images.clone()
-    mixed_depth = depth.clone()
-    mixed_images[:, :, y1:y2, x1:x2] = images[perm, :, y1:y2, x1:x2]
-    if mixed_depth.ndim == 4:
-        mixed_depth[:, :, y1:y2, x1:x2] = depth[perm, :, y1:y2, x1:x2]
-    else:
-        mixed_depth[:, y1:y2, x1:x2] = depth[perm, y1:y2, x1:x2]
-    return mixed_images, mixed_depth
