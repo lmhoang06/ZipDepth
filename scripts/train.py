@@ -32,6 +32,12 @@ from torch.utils.data import DataLoader
 
 from zipdepth.model.architecture import create_model
 from zipdepth.data.dataset import LargeScaleDepthDataset, BalancedDomainSampler
+from zipdepth.data.streaming_dataset import (
+    get_supported_mds_shuffle_algos,
+    get_supported_mds_batching_methods,
+    get_supported_mds_partition_algos,
+    get_supported_mds_sampling_methods,
+)
 from zipdepth.data.transforms import get_train_transforms
 from zipdepth.training.trainer import ZipDepthTrainer
 from zipdepth.training.distributed import (
@@ -52,6 +58,9 @@ def load_config(config_path: str) -> dict:
         print(f"[Warning] Config not found: {config_path}")
         return {}
     with open(p) as f:
+        if p.suffix.lower() in ('.yaml', '.yml'):
+            import yaml
+            return yaml.safe_load(f) or {}
         return json.load(f)
 
 
@@ -78,6 +87,25 @@ def merge_config_args(cfg: dict, args: argparse.Namespace) -> argparse.Namespace
         'mds_dirs':            cfg.get('data', {}).get('mds_dirs', None),
         'streams_config':      cfg.get('data', {}).get('streams_config', None),
         'cache_limit':         cfg.get('data', {}).get('cache_limit', None),
+        'shuffle_algo':        cfg.get('data', {}).get('shuffle_algo', None),
+        'shuffle_block_size':  cfg.get('data', {}).get('shuffle_block_size', None),
+        'shuffle_seed':        cfg.get('data', {}).get('shuffle_seed', None),
+        'batching_method':     cfg.get('data', {}).get('batching_method', None),
+        'sampling_method':     cfg.get('data', {}).get('sampling_method', None),
+        'sampling_granularity':cfg.get('data', {}).get('sampling_granularity', None),
+        'partition_algo':      cfg.get('data', {}).get('partition_algo', None),
+        'epoch_size':          cfg.get('data', {}).get('epoch_size', None),
+        'predownload':         cfg.get('data', {}).get('predownload', None),
+        'prefetch_factor':     cfg.get('data', {}).get('prefetch_factor', 3),
+        'num_canonical_nodes': cfg.get('data', {}).get('num_canonical_nodes', None),
+        'download_retry':      cfg.get('data', {}).get('download_retry', None),
+        'download_timeout':    cfg.get('data', {}).get('download_timeout', None),
+        'validate_hash':       cfg.get('data', {}).get('validate_hash', None),
+        'keep_zip':            cfg.get('data', {}).get('keep_zip', None),
+        'allow_unsafe_types':  cfg.get('data', {}).get('allow_unsafe_types', None),
+        'replication':         cfg.get('data', {}).get('replication', None),
+        'mds_split':           cfg.get('data', {}).get('split', None),
+        'mds_kwargs':          cfg.get('data', {}).get('mds_kwargs', None),
         'domains':             cfg.get('data', {}).get('domains', None),
         'max_train_samples':   cfg.get('data', {}).get('max_samples', None),
         'balanced_sampling':   cfg.get('data', {}).get('balanced_sampling', False),
@@ -108,6 +136,8 @@ def merge_config_args(cfg: dict, args: argparse.Namespace) -> argparse.Namespace
             setattr(args, key, value)
     if hasattr(args, 'hdn_segments') and isinstance(args.hdn_segments, str):
         args.hdn_segments = tuple(int(x.strip()) for x in args.hdn_segments.split(',') if x.strip())
+    if hasattr(args, 'mds_kwargs') and isinstance(args.mds_kwargs, str):
+        args.mds_kwargs = json.loads(args.mds_kwargs)
     return args
 
 
@@ -204,14 +234,31 @@ def main(args):
             "transform": train_transforms,
             "channels_first": False,
         }
-        if hasattr(args, 'shuffle_algo') and args.shuffle_algo:
-            loader_kwargs["shuffle_algo"] = args.shuffle_algo
-        if hasattr(args, 'num_canonical_nodes') and args.num_canonical_nodes is not None:
-            loader_kwargs["num_canonical_nodes"] = args.num_canonical_nodes
-        if hasattr(args, 'shuffle_block_size') and args.shuffle_block_size is not None:
-            loader_kwargs["shuffle_block_size"] = args.shuffle_block_size
-        if hasattr(args, 'predownload') and args.predownload is not None:
-            loader_kwargs["predownload"] = args.predownload
+        if isinstance(getattr(args, 'mds_kwargs', None), dict):
+            loader_kwargs.update(args.mds_kwargs)
+        mds_opt_map = (
+            ("shuffle_algo", "shuffle_algo"),
+            ("shuffle_block_size", "shuffle_block_size"),
+            ("shuffle_seed", "shuffle_seed"),
+            ("batching_method", "batching_method"),
+            ("sampling_method", "sampling_method"),
+            ("sampling_granularity", "sampling_granularity"),
+            ("partition_algo", "partition_algo"),
+            ("epoch_size", "epoch_size"),
+            ("predownload", "predownload"),
+            ("num_canonical_nodes", "num_canonical_nodes"),
+            ("download_retry", "download_retry"),
+            ("download_timeout", "download_timeout"),
+            ("validate_hash", "validate_hash"),
+            ("keep_zip", "keep_zip"),
+            ("allow_unsafe_types", "allow_unsafe_types"),
+            ("replication", "replication"),
+            ("mds_split", "split"),
+        )
+        for arg_name, kw_name in mds_opt_map:
+            val = getattr(args, arg_name, None)
+            if val is not None:
+                loader_kwargs[kw_name] = val
         train_loader, train_dataset = create_mds_dataloader(**loader_kwargs)
         train_sampler = None
     else:
@@ -508,17 +555,48 @@ if __name__ == '__main__':
                         help='Local disk cache limit for streaming from remote buckets (e.g. "5gb")')
     parser.add_argument('--domains', type=str, default=None,
                         help='Comma-separated domain filter (e.g. "kitti,nyu")')
-    parser.add_argument('--shuffle-algo', type=str, default='py1e',
-                        choices=['py1s', 'py1e', 'py2s'],
-                        help='MosaicML shuffle algorithm ("py1e" for block-random multi-domain mixing, "py1s" for shard-sequential)')
-    parser.add_argument('--shuffle-block-size', type=int, default=16384,
-                        help='Block size for py1e shuffling (default: 16384 samples ~ 14 shards ~ 7GB, safe for Kaggle/Colab)')
-    parser.add_argument('--predownload', type=int, default=2000,
-                        help='Number of samples to predownload ahead of execution (recommend >= 2000 for 512MB shards)')
-    parser.add_argument('--prefetch-factor', type=int, default=3,
+    parser.add_argument('--shuffle-algo', type=str, default=None,
+                        choices=get_supported_mds_shuffle_algos(),
+                        help='MosaicML shuffle algorithm (all installed algos supported; default: "naive" for local streams, "py1e" for remote streams)')
+    parser.add_argument('--shuffle-block-size', type=int, default=None,
+                        help='Block size for block-based MDS shuffling (py1e/py1br; default: 16384 when unspecified)')
+    parser.add_argument('--shuffle-seed', type=int, default=None,
+                        help='Base random seed for MosaicML Streaming shuffling (default: 9176)')
+    parser.add_argument('--batching-method', type=str, default=None,
+                        choices=get_supported_mds_batching_methods(),
+                        help='MosaicML Streaming batching method (random, stratified, per_stream, device_per_stream)')
+    parser.add_argument('--sampling-method', type=str, default=None,
+                        choices=get_supported_mds_sampling_methods(),
+                        help='MosaicML Streaming sampling method (balanced or fixed)')
+    parser.add_argument('--sampling-granularity', type=int, default=None,
+                        help='MosaicML Streaming sampling granularity (default: 1)')
+    parser.add_argument('--partition-algo', type=str, default=None,
+                        choices=get_supported_mds_partition_algos(),
+                        help='MosaicML Streaming partition algorithm (relaxed or orig)')
+    parser.add_argument('--epoch-size', type=str, default=None,
+                        help='Override samples per epoch for MDS (int or shorthand e.g. "100k", "1m")')
+    parser.add_argument('--predownload', type=int, default=None,
+                        help='Number of samples to predownload ahead of execution (default: max(8*bs, 2000) for remote)')
+    parser.add_argument('--prefetch-factor', type=int, default=None,
                         help='Number of batches loaded in advance per worker (default: 3)')
-    parser.add_argument('--num-canonical-nodes', type=int, default=1,
-                        help='Number of canonical nodes for shuffle partitioning (default 1 ensures strictly sequential shard reads)')
+    parser.add_argument('--num-canonical-nodes', type=int, default=None,
+                        help='Number of canonical nodes for MDS shuffle partitioning')
+    parser.add_argument('--download-retry', type=int, default=None,
+                        help='Number of download retries for remote MDS streams')
+    parser.add_argument('--download-timeout', type=float, default=None,
+                        help='Download timeout in seconds for remote MDS streams')
+    parser.add_argument('--validate-hash', type=str, default=None,
+                        help='Hash algorithm to validate downloaded MDS shards (e.g. "sha256")')
+    parser.add_argument('--keep-zip', action='store_true', default=None,
+                        help='Keep compressed MDS shard copies on disk after decompression')
+    parser.add_argument('--allow-unsafe-types', action='store_true', default=None,
+                        help='Allow unsafe pickle types when reading MDS shards')
+    parser.add_argument('--replication', type=int, default=None,
+                        help='Replication factor for MosaicML Streaming partitions')
+    parser.add_argument('--mds-split', type=str, default=None,
+                        help='Subdirectory split name for MDS datasets (e.g. "train")')
+    parser.add_argument('--mds-kwargs', type=str, default=None,
+                        help='Extra MosaicML StreamingDataset kwargs as a JSON object string (for future MDS options)')
     parser.add_argument('--max-train-samples', type=int, default=None)
 
     # Training (override config)

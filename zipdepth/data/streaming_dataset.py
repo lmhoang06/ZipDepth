@@ -25,6 +25,56 @@ except ImportError:
     STREAMING_AVAILABLE = False
 
 
+_DEFAULT_MDS_SHUFFLE_ALGOS = ("naive", "py1br", "py1e", "py1s", "py2s")
+_DEFAULT_MDS_BATCHING_METHODS = ("device_per_stream", "per_stream", "random", "stratified")
+_DEFAULT_MDS_PARTITION_ALGOS = ("orig", "relaxed")
+_DEFAULT_MDS_SAMPLING_METHODS = ("balanced", "fixed")
+
+
+def get_supported_mds_shuffle_algos():
+    """Return all shuffle algorithms supported by the installed mosaicml-streaming."""
+    if STREAMING_AVAILABLE:
+        try:
+            from streaming.base import shuffle as streaming_shuffle
+            algos = getattr(streaming_shuffle, "algos", None)
+            if algos:
+                return sorted(algos.keys())
+        except Exception:
+            pass
+    return list(_DEFAULT_MDS_SHUFFLE_ALGOS)
+
+
+def get_supported_mds_batching_methods():
+    """Return all batching methods supported by the installed mosaicml-streaming."""
+    if STREAMING_AVAILABLE:
+        try:
+            from streaming.base import batching as streaming_batching
+            methods = getattr(streaming_batching, "batching_methods", None)
+            if methods:
+                return sorted(methods.keys())
+        except Exception:
+            pass
+    return list(_DEFAULT_MDS_BATCHING_METHODS)
+
+
+def get_supported_mds_partition_algos():
+    """Return all partition algorithms supported by the installed mosaicml-streaming."""
+    if STREAMING_AVAILABLE:
+        try:
+            from streaming.base import partition as streaming_partition
+            algos = getattr(streaming_partition, "algos", None)
+            if algos:
+                return sorted(algos.keys())
+        except Exception:
+            pass
+    return list(_DEFAULT_MDS_PARTITION_ALGOS)
+
+
+def get_supported_mds_sampling_methods():
+    """Return all sampling methods supported by mosaicml-streaming."""
+    return list(_DEFAULT_MDS_SAMPLING_METHODS)
+
+
 def _patch_streaming_hf_downloader():
     """Patches MosaicML's HFDownloader to stream directly from Hugging Face CloudFront CDN.
 
@@ -502,20 +552,28 @@ def create_mds_dataloader(
     if transform is None:
         transform = get_train_transforms(height=height, width=width)
 
+    # Strip None values from optional StreamingDataset kwargs so MosaicML's own
+    # non-None defaults (e.g. shuffle_seed=9176, batching_method='random') stay intact.
+    kwargs = {k: v for k, v in kwargs.items() if v is not None}
+
     # If remote cloud streams are present, ensure cache_limit is set (default '15gb')
-    # to protect Kaggle disk space from overflowing (COCO ~113GB + BDD100K ~43GB)
+    # to protect Kaggle/Colab disk space from overflowing
     has_remote = any(getattr(s, 'remote', None) is not None for s in streams)
     if has_remote and cache_limit is None:
         cache_limit = "15gb"
         print("[Info] Remote cloud streams detected without cache_limit. Setting default cache_limit='15gb' to protect local disk.")
 
-    if has_remote and "shuffle_algo" not in kwargs:
-        kwargs["shuffle_algo"] = "py1e"
-        print("[Info] Remote cloud streams detected. Using shuffle_algo='py1e' (block-random multi-domain mixing).")
+    if "shuffle_algo" not in kwargs:
+        if has_remote:
+            kwargs["shuffle_algo"] = "py1e"
+            print("[Info] Remote cloud streams detected. Using shuffle_algo='py1e' (block-random multi-domain mixing).")
+        else:
+            kwargs["shuffle_algo"] = "naive"
+            print("[Info] All MDS streams are local. Using shuffle_algo='naive' (true global IID shuffle).")
 
-    if kwargs.get("shuffle_algo") == "py1e" and "shuffle_block_size" not in kwargs:
+    if kwargs.get("shuffle_algo") in ("py1e", "py1br") and "shuffle_block_size" not in kwargs:
         kwargs["shuffle_block_size"] = 16384
-        print("[Info] Setting shuffle_block_size=16384 (~14 shards / ~7GB active) for safe bounded multi-domain mixing.")
+        print(f"[Info] Setting shuffle_block_size=16384 for {kwargs['shuffle_algo']} (~14 shards / ~7GB active).")
 
     if has_remote and "num_canonical_nodes" not in kwargs:
         kwargs["num_canonical_nodes"] = 1
