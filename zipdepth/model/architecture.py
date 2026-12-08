@@ -39,7 +39,27 @@ MODEL_CONFIGS = {
         'dec_ch': 288,
         'half_dec_ch': 64,
         'use_global': True,
-    }
+    },
+    'repvit_m0_9': {
+        'dims': [48, 96, 192, 384],
+        'depths': [2, 2, 14, 2],
+        'heads': 4,
+        'dec_ch': 96,
+        'half_dec_ch': 32,
+        'use_global': True,
+        'encoder_type': 'repvit',
+        'timm_name': 'repvit_m0_9',
+    },
+    'repvit_m1_0': {
+        'dims': [56, 112, 224, 448],
+        'depths': [2, 2, 14, 2],
+        'heads': 4,
+        'dec_ch': 96,
+        'half_dec_ch': 32,
+        'use_global': True,
+        'encoder_type': 'repvit',
+        'timm_name': 'repvit_m1_0',
+    },
 }
 
 
@@ -577,6 +597,117 @@ class ZipDepthEncoder(nn.Module):
                 m.fuse()
 
 
+class RepViTZipDepthEncoder(nn.Module):
+    """Pretrained RepViT backbone wrapped to match ZipDepthEncoder's 5-scale interface.
+
+    context_mode controls ZipDepth's Stage 2/3 custom context blocks
+    (MinimalMultiScale + StripPoolingAttention at S2; ChannelAttention + GlobalContextBlock at S3):
+      - 'none'  : omit S2/S3 custom blocks (keep only SPPF + MinimalCrossScale neck)
+      - 'inline': keep S2/S3 custom blocks in ZipDepth's original between-stage positions
+      - 'post'  : run RepViT cleanly end-to-end, apply S2/S3 custom blocks as post-stage neck
+    """
+    def __init__(
+        self,
+        timm_name: str,
+        dims: List[int],
+        pretrained: bool = True,
+        use_global: bool = True,
+        global_mode: str = 'balanced',
+        context_mode: str = 'inline',
+    ):
+        super().__init__()
+        import timm
+        if context_mode not in ('none', 'inline', 'post'):
+            raise ValueError(f"Unsupported context_mode={context_mode!r}. Expected 'none', 'inline', or 'post'.")
+        self.timm_name = timm_name
+        self.pretrained = pretrained
+        self.use_global = use_global
+        self.global_mode = global_mode
+        self.context_mode = context_mode
+
+        self.backbone = timm.create_model(timm_name, pretrained=pretrained, num_classes=0)
+
+        # Optional S2/S3 ZipDepth custom context blocks
+        if context_mode in ('inline', 'post'):
+            s2_ctx = [MinimalMultiScale(dims[1])]
+            if use_global and global_mode in ('balanced', 'full'):
+                s2_ctx.append(StripPoolingAttention(dims[1]))
+            self.ctx_s2 = nn.Sequential(*s2_ctx)
+
+            s3_ctx = [ChannelAttention(dims[2], reduction=8)]
+            if use_global:
+                s3_ctx.append(GlobalContextBlock(dims[2]))
+            self.ctx_s3 = nn.Sequential(*s3_ctx)
+        else:
+            self.ctx_s2 = None
+            self.ctx_s3 = None
+
+        # ZipDepth neck: SPPF + Cross-scale
+        self.spp = LightweightSPPF(dims[3], dims[3])
+        self.cross_scale = MinimalCrossScale(dims[2], dims[3])
+
+    def init_new_modules(self, init_fn):
+        """Initialize only newly added context/neck modules without touching pretrained RepViT weights."""
+        for mod in (self.ctx_s2, self.ctx_s3, self.spp, self.cross_scale):
+            if mod is not None:
+                mod.apply(init_fn)
+        if self.pretrained:
+            self._zero_init_context()
+
+    def _zero_init_context(self):
+        """Make S2/S3 residual/gate context blocks near-identity at step 0 to protect pretrained features."""
+        for ctx in (self.ctx_s2, self.ctx_s3):
+            if ctx is None:
+                continue
+            for m in ctx.modules():
+                if isinstance(m, MinimalMultiScale):
+                    nn.init.zeros_(m.bn.weight)
+                    nn.init.zeros_(m.bn.bias)
+                elif isinstance(m, GlobalContextBlock):
+                    nn.init.zeros_(m.transform[-1].weight)
+                    nn.init.zeros_(m.transform[-1].bias)
+                elif isinstance(m, StripPoolingAttention):
+                    # sigmoid(4.0) ~= 0.982 so gate passes pretrained activations nearly unchanged at step 0
+                    nn.init.zeros_(m.gate_conv[1].weight)
+                    nn.init.constant_(m.gate_conv[1].bias, 4.0)
+
+    def forward(self, x: torch.Tensor) -> Tuple[torch.Tensor, List[torch.Tensor]]:
+        # Tap stride-2 feature right after RepViT's first stem conv+act (matches ZipDepth stem_half)
+        s_half = self.backbone.stem.act1(self.backbone.stem.conv1(x))
+        s_quarter = self.backbone.stem.conv2(s_half)
+
+        s1 = self.backbone.stages[0](s_quarter)
+        s2 = self.backbone.stages[1](s1)
+        if self.context_mode == 'inline' and self.ctx_s2 is not None:
+            s2 = self.ctx_s2(s2)
+
+        s3 = self.backbone.stages[2](s2)
+        if self.context_mode == 'inline' and self.ctx_s3 is not None:
+            s3 = self.ctx_s3(s3)
+
+        s4 = self.backbone.stages[3](s3)
+
+        if self.context_mode == 'post':
+            if self.ctx_s2 is not None:
+                s2 = self.ctx_s2(s2)
+            if self.ctx_s3 is not None:
+                s3 = self.ctx_s3(s3)
+
+        s4 = self.spp(s4)
+        s3, s4 = self.cross_scale(s3, s4)
+
+        return s_half, [s1, s2, s3, s4]
+
+    def fuse(self):
+        if hasattr(self.backbone, 'fuse') and callable(self.backbone.fuse):
+            self.backbone.fuse()
+        for mod in (self.ctx_s2, self.ctx_s3, self.spp, self.cross_scale):
+            if mod is not None:
+                for m in mod.modules():
+                    if hasattr(m, 'fuse') and callable(m.fuse):
+                        m.fuse()
+
+
 # =============================================================================
 # MAIN MODEL
 # =============================================================================
@@ -587,23 +718,36 @@ class ZipDepth(nn.Module):
         global_mode:  str  = 'balanced',
         pretrained:   bool = False,
         upsample_unfold: bool = True,
+        context_mode: str  = 'inline',
     ):
         super().__init__()
 
         cfg = MODEL_CONFIGS.get(variant, MODEL_CONFIGS['base'])
-        self.variant    = variant
-        self.global_mode = global_mode
+        self.variant      = variant
+        self.global_mode  = global_mode
+        self.context_mode = context_mode
+        self.encoder_type = cfg.get('encoder_type', 'repvgg')
 
         use_global = cfg.get('use_global', True) and global_mode != 'none'
 
-        self.encoder = ZipDepthEncoder(
-            in_ch      = 3,
-            dims       = cfg['dims'],
-            depths     = cfg['depths'],
-            num_heads  = cfg.get('heads', 4),
-            use_global = use_global,
-            global_mode= global_mode
-        )
+        if self.encoder_type == 'repvit':
+            self.encoder = RepViTZipDepthEncoder(
+                timm_name    = cfg['timm_name'],
+                dims         = cfg['dims'],
+                pretrained   = pretrained,
+                use_global   = use_global,
+                global_mode  = global_mode,
+                context_mode = context_mode,
+            )
+        else:
+            self.encoder = ZipDepthEncoder(
+                in_ch      = 3,
+                dims       = cfg['dims'],
+                depths     = cfg['depths'],
+                num_heads  = cfg.get('heads', 4),
+                use_global = use_global,
+                global_mode= global_mode
+            )
 
         self.decoder = ZipDepthDecoder(
             enc_dims    = cfg['dims'],
@@ -616,10 +760,15 @@ class ZipDepth(nn.Module):
         self.register_buffer('mean', torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1))
         self.register_buffer('std',  torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1))
 
-        self.apply(self._init_weights)
-
-        if pretrained:
-            print("[Warning] Pretrained weights not available yet.")
+        if self.encoder_type == 'repvit':
+            self.decoder.apply(self._init_weights)
+            self.encoder.init_new_modules(self._init_weights)
+            if not pretrained:
+                self.encoder.backbone.apply(self._init_weights)
+        else:
+            self.apply(self._init_weights)
+            if pretrained:
+                print("[Warning] Pretrained weights not available yet.")
 
     # ------------------------------------------------------------------
     def _init_weights(self, m: nn.Module):
@@ -682,7 +831,9 @@ class ZipDepth(nn.Module):
 # =============================================================================
 
 def create_model(variant: str = 'base', **kwargs) -> ZipDepth:
-    variant = variant.lower().replace('-', '_').replace('zip_', '').replace('depth_', '')
-    if variant not in MODEL_CONFIGS:
-        variant = 'base'
-    return ZipDepth(variant=variant, **kwargs)
+    norm = variant.lower().replace('-', '_')
+    if norm not in MODEL_CONFIGS:
+        norm = norm.replace('zip_', '').replace('depth_', '')
+    if norm not in MODEL_CONFIGS:
+        norm = 'base'
+    return ZipDepth(variant=norm, **kwargs)

@@ -69,6 +69,8 @@ def merge_config_args(cfg: dict, args: argparse.Namespace) -> argparse.Namespace
     defaults = {
         'model_variant':       cfg.get('model', {}).get('variant', 'base'),
         'upsample_unfold':     cfg.get('model', {}).get('upsample_unfold', True),
+        'pretrained':          cfg.get('model', {}).get('pretrained', False),
+        'context_mode':        cfg.get('model', {}).get('context_mode', 'inline'),
         'loss_type':           cfg.get('loss', {}).get('type', 'original'),
         'alpha_ssi':           cfg.get('loss', {}).get('alpha_ssi', 1.0),
         'alpha_grad':          cfg.get('loss', {}).get('alpha_grad', 2.0),
@@ -119,6 +121,7 @@ def merge_config_args(cfg: dict, args: argparse.Namespace) -> argparse.Namespace
         'max_step_checkpoints':cfg.get('training', {}).get('max_step_checkpoints', 5),
         'max_steps':           cfg.get('training', {}).get('max_steps', 0),
         'lr':                  cfg.get('optimizer', {}).get('lr', 5e-4),
+        'backbone_lr_scale':   cfg.get('optimizer', {}).get('backbone_lr_scale', 1.0),
         'weight_decay':        cfg.get('optimizer', {}).get('weight_decay', 0.01),
         'scale_lr':            cfg.get('optimizer', {}).get('scale_lr_with_gpus', False),
         'amp':                 cfg.get('amp', {}).get('enabled', True),
@@ -192,7 +195,12 @@ def main(args):
     # MODEL
     # ========================================================================
     print_main("\nCreating model...", rank)
-    model = create_model(variant=args.model_variant, upsample_unfold=args.upsample_unfold)
+    model = create_model(
+        variant=args.model_variant,
+        upsample_unfold=args.upsample_unfold,
+        pretrained=args.pretrained,
+        context_mode=args.context_mode,
+    )
     if is_main:
         model.print_model_summary()
     model = model.to(device)
@@ -302,11 +310,30 @@ def main(args):
     # ========================================================================
     # OPTIMIZER & SCHEDULER
     # ========================================================================
-    model_params = model.module.parameters() if is_distributed else model.parameters()
+    raw_model = model.module if is_distributed else model
     base_lr = args.lr
     actual_lr = base_lr * math.sqrt(world_size) if (is_distributed and args.scale_lr) else base_lr
 
-    optimizer = optim.AdamW(model_params, lr=actual_lr, weight_decay=args.weight_decay)
+    def _build_adamw(lr_val):
+        scale = float(getattr(args, 'backbone_lr_scale', 1.0) or 1.0)
+        if scale != 1.0:
+            bb_params, other_params = [], []
+            for name, p in raw_model.named_parameters():
+                if not p.requires_grad:
+                    continue
+                if name.startswith('encoder.backbone.'):
+                    bb_params.append(p)
+                else:
+                    other_params.append(p)
+            if bb_params:
+                groups = [
+                    {'params': bb_params, 'lr': lr_val * scale},
+                    {'params': other_params, 'lr': lr_val},
+                ]
+                return optim.AdamW(groups, weight_decay=args.weight_decay), [lr_val * scale, lr_val]
+        return optim.AdamW(raw_model.parameters(), lr=lr_val, weight_decay=args.weight_decay), lr_val
+
+    optimizer, max_lr_cfg = _build_adamw(actual_lr)
 
     # steps_per_epoch counts optimizer updates (micro-batches / grad_accum_steps)
     steps_per_epoch = math.ceil(len(train_loader) / max(1, args.grad_accum_steps))
@@ -320,7 +347,7 @@ def main(args):
 
     scheduler = optim.lr_scheduler.OneCycleLR(
         optimizer,
-        max_lr=actual_lr,
+        max_lr=max_lr_cfg,
         total_steps=total_steps,
         pct_start=0.05,
         anneal_strategy='cos',
@@ -468,8 +495,7 @@ def main(args):
             model.load_state_dict(state_dict)
             start_epoch = 0
             trainer.global_step = 0
-            model_params = model.module.parameters() if is_distributed else model.parameters()
-            optimizer = optim.AdamW(model_params, lr=base_lr, weight_decay=args.weight_decay)
+            optimizer, _ = _build_adamw(base_lr)
             total_steps = args.epochs * steps_per_epoch
             warmup_steps = max(10, min(1000, steps_per_epoch // 2))
             scheduler = optim.lr_scheduler.SequentialLR(
@@ -480,7 +506,7 @@ def main(args):
             )
             trainer.optimizer = optimizer
             trainer.scheduler = scheduler
-            print_main(f"Warm restart: LR={base_lr:.2e}, warmup={warmup_steps} steps", rank)
+            print_main(f"Warm restart: LR={base_lr:.2e} (backbone_scale={args.backbone_lr_scale}), warmup={warmup_steps} steps", rank)
 
         else:
             # Standard resume: restore model, optimizer, and scheduler exactly.
@@ -489,7 +515,7 @@ def main(args):
             start_epoch = trainer.global_step // steps_per_epoch
             scheduler = optim.lr_scheduler.OneCycleLR(
                 optimizer,
-                max_lr=actual_lr,
+                max_lr=max_lr_cfg,
                 total_steps=total_steps,
                 pct_start=0.05,
                 anneal_strategy='cos',
@@ -540,7 +566,12 @@ if __name__ == '__main__':
 
     # Model (override config)
     parser.add_argument('--model-variant', type=str, default=None,
-                        choices=['small', 'base', 'large', 'giant'])
+                        choices=['small', 'base', 'large', 'giant', 'repvit_m0_9', 'repvit_m1_0'])
+    parser.add_argument('--pretrained', action='store_true', default=None,
+                        help='Load ImageNet pretrained backbone weights (supported for repvit_* variants)')
+    parser.add_argument('--context-mode', type=str, default=None,
+                        choices=['none', 'inline', 'post'],
+                        help='ZipDepth S2/S3 custom context block placement for repvit_* variants')
 
     # Data
     parser.add_argument('--data-format', type=str, default=None,
@@ -605,6 +636,8 @@ if __name__ == '__main__':
     parser.add_argument('--grad-accum-steps', type=int, default=None,
                         help='Micro-batches per optimizer update (effective batch = batch_size * this)')
     parser.add_argument('--lr', type=float, default=None)
+    parser.add_argument('--backbone-lr-scale', type=float, default=None,
+                        help='LR multiplier for pretrained encoder.backbone (e.g. 0.25)')
     parser.add_argument('--num-workers', type=int, default=None)
     parser.add_argument('--save-dir', type=str, default=None)
     parser.add_argument('--save-every-steps', type=int, default=None)

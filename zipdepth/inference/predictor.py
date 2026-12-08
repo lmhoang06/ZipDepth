@@ -58,6 +58,7 @@ class DepthInference:
         ensure_multiple_of: int = 32,
         warmup_iters: int = 3,
         upsample_unfold: bool = True,
+        context_mode: str = 'inline',
     ):
         self.device = device
         self.variant = variant
@@ -70,7 +71,11 @@ class DepthInference:
         self.dtype = torch.float16 if self.use_half else torch.float32
 
         print(f"Loading ZipDepth-{variant}...")
-        self.model = create_model(variant=variant, upsample_unfold=upsample_unfold)
+        self.model = create_model(
+            variant=variant,
+            upsample_unfold=upsample_unfold,
+            context_mode=context_mode,
+        )
 
         checkpoint = torch.load(checkpoint_path, map_location='cpu', weights_only=True)
         sd = checkpoint.get('model_state_dict', checkpoint)
