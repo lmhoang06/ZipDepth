@@ -613,7 +613,7 @@ class RepViTZipDepthEncoder(nn.Module):
         pretrained: bool = True,
         use_global: bool = True,
         global_mode: str = 'balanced',
-        context_mode: str = 'inline',
+        context_mode: str = 'none',
     ):
         super().__init__()
         import timm
@@ -718,7 +718,7 @@ class ZipDepth(nn.Module):
         global_mode:  str  = 'balanced',
         pretrained:   bool = False,
         upsample_unfold: bool = True,
-        context_mode: str  = 'inline',
+        context_mode: str  = 'none',
     ):
         super().__init__()
 

@@ -58,7 +58,7 @@ class DepthInference:
         ensure_multiple_of: int = 32,
         warmup_iters: int = 3,
         upsample_unfold: bool = True,
-        context_mode: str = 'inline',
+        context_mode: str = 'none',
     ):
         self.device = device
         self.variant = variant

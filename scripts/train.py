@@ -70,7 +70,7 @@ def merge_config_args(cfg: dict, args: argparse.Namespace) -> argparse.Namespace
         'model_variant':       cfg.get('model', {}).get('variant', 'base'),
         'upsample_unfold':     cfg.get('model', {}).get('upsample_unfold', True),
         'pretrained':          cfg.get('model', {}).get('pretrained', False),
-        'context_mode':        cfg.get('model', {}).get('context_mode', 'inline'),
+        'context_mode':        cfg.get('model', {}).get('context_mode', 'none'),
         'loss_type':           cfg.get('loss', {}).get('type', 'original'),
         'alpha_ssi':           cfg.get('loss', {}).get('alpha_ssi', 1.0),
         'alpha_grad':          cfg.get('loss', {}).get('alpha_grad', 2.0),
