@@ -36,7 +36,10 @@ def main():
     parser.add_argument('--checkpoint', type=str, required=True,
                         help='Path to the ZipDepth checkpoint (.pth)')
     parser.add_argument('--variant', type=str, default='base',
-                        choices=['small', 'base', 'large', 'giant'])
+                        choices=['small', 'base', 'large', 'giant', 'repvit_m0_9', 'repvit_m1_0'])
+    parser.add_argument('--context-mode', type=str, default='none',
+                        choices=['none', 'inline', 'post'],
+                        help='S2/S3 context placement; must match training (only used by repvit_* variants)')
     parser.add_argument('--output_dir', type=str, default='./eval_results',
                         help='Output directory (a per-dataset subfolder is created)')
 
@@ -95,6 +98,7 @@ def main():
         input_size=args.input_size,
         upsample_unfold=not args.npu,
         warmup_iters=0,
+        context_mode=args.context_mode,
     )
 
     output_dir = Path(args.output_dir) / args.dataset
