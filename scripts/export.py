@@ -36,8 +36,13 @@ from zipdepth.utils.model_utils import fuse_remaining_conv_bn, strip_state_dict_
 # =============================================================================
 
 def load_model(ckpt_path: str, variant: str, global_mode: str, device: str,
-               upsample_unfold: bool = True) -> nn.Module:
-    model = create_model(variant=variant, global_mode=global_mode, upsample_unfold=upsample_unfold)
+               upsample_unfold: bool = True, context_mode: str = 'none') -> nn.Module:
+    model = create_model(
+        variant=variant,
+        global_mode=global_mode,
+        upsample_unfold=upsample_unfold,
+        context_mode=context_mode,
+    )
     print(f"Loading checkpoint: {ckpt_path}")
     ckpt = torch.load(ckpt_path, map_location='cpu', weights_only=True)
     sd = ckpt.get('model_state_dict', ckpt)
@@ -147,7 +152,10 @@ def main():
                         choices=['onnx', 'torchscript', 'torchscript-frozen'],
                         help='Export format')
     parser.add_argument('--variant',      type=str, default='base',
-                        choices=['small', 'base', 'large', 'giant'])
+                        choices=['small', 'base', 'large', 'giant', 'repvit_m0_9', 'repvit_m1_0'])
+    parser.add_argument('--context-mode', type=str, default='none',
+                        choices=['none', 'inline', 'post'],
+                        help='S2/S3 context placement for repvit_* variants (default: none)')
     parser.add_argument('--global-mode',  type=str, default='balanced',
                         choices=['none', 'balanced', 'full'])
     parser.add_argument('--height',       type=int, default=384)
@@ -172,7 +180,7 @@ def main():
 
     print(f"\nExporting ZipDepth-{args.variant} → {fmt}  ({args.width}x{args.height})")
     model = load_model(args.ckpt, args.variant, args.global_mode, device,
-                       upsample_unfold=not args.npu)
+                       upsample_unfold=not args.npu, context_mode=args.context_mode)
 
     if fmt == 'onnx':
         export_onnx(model, input_shape, output_path, opset=args.opset)

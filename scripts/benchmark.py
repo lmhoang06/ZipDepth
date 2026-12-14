@@ -142,22 +142,36 @@ def _print_model_info(model, model_fused, input_size, device, skip_flops_check=F
 
         def _cp(*mods): return sum(p.numel() for m in mods for p in m.parameters())
 
-        sections = [
-            ("Stem + Stage 1 (RepVGG)", _cp(enc.stem_half, enc.stem_quarter, enc.stage1),
-                                        _cp(enc_f.stem_half, enc_f.stem_quarter, enc_f.stage1)),
-            ("Stage 2 (+SPA)",          _cp(enc.down2, enc.stage2),
-                                        _cp(enc_f.down2, enc_f.stage2)),
-            ("Stage 3 (+SE, GCB)",      _cp(enc.down3, enc.stage3),
-                                        _cp(enc_f.down3, enc_f.stage3)),
-            ("Stage 4",                 _cp(enc.down4, enc.stage4),
-                                        _cp(enc_f.down4, enc_f.stage4)),
-            ("SPPF + Cross-Scale",      _cp(enc.spp, enc.cross_scale),
-                                        _cp(enc_f.spp, enc_f.cross_scale)),
-            ("FPN Fusion",              _cp(dec.proj4, dec.fuse3, dec.fuse2, dec.fuse1, dec.fuse_half),
-                                        _cp(dec_f.proj4, dec_f.fuse3, dec_f.fuse2, dec_f.fuse1, dec_f.fuse_half)),
-            ("Head + Convex Upsample",  _cp(dec.head_half, dec.convex_up),
-                                        _cp(dec_f.head_half, dec_f.convex_up)),
-        ]
+        if hasattr(enc, 'backbone'):
+            sections = [
+                ("Stem (RepViT)",           _cp(enc.backbone.stem),             _cp(enc_f.backbone.stem)),
+                ("Stage 1 (RepViT)",        _cp(enc.backbone.stages[0]),        _cp(enc_f.backbone.stages[0])),
+                ("Stage 2 (RepViT)",        _cp(enc.backbone.stages[1]),        _cp(enc_f.backbone.stages[1])),
+                ("Stage 3 (RepViT)",        _cp(enc.backbone.stages[2]),        _cp(enc_f.backbone.stages[2])),
+                ("Stage 4 (RepViT)",        _cp(enc.backbone.stages[3]),        _cp(enc_f.backbone.stages[3])),
+                ("SPPF + Cross-Scale",      _cp(enc.spp, enc.cross_scale),      _cp(enc_f.spp, enc_f.cross_scale)),
+                ("FPN Fusion",              _cp(dec.proj4, dec.fuse3, dec.fuse2, dec.fuse1, dec.fuse_half),
+                                            _cp(dec_f.proj4, dec_f.fuse3, dec_f.fuse2, dec_f.fuse1, dec_f.fuse_half)),
+                ("Head + Convex Upsample",  _cp(dec.head_half, dec.convex_up),
+                                            _cp(dec_f.head_half, dec_f.convex_up)),
+            ]
+        else:
+            sections = [
+                ("Stem + Stage 1 (RepVGG)", _cp(enc.stem_half, enc.stem_quarter, enc.stage1),
+                                            _cp(enc_f.stem_half, enc_f.stem_quarter, enc_f.stage1)),
+                ("Stage 2 (+SPA)",          _cp(enc.down2, enc.stage2),
+                                            _cp(enc_f.down2, enc_f.stage2)),
+                ("Stage 3 (+SE, GCB)",      _cp(enc.down3, enc.stage3),
+                                            _cp(enc_f.down3, enc_f.stage3)),
+                ("Stage 4",                 _cp(enc.down4, enc.stage4),
+                                            _cp(enc_f.down4, enc_f.stage4)),
+                ("SPPF + Cross-Scale",      _cp(enc.spp, enc.cross_scale),
+                                            _cp(enc_f.spp, enc_f.cross_scale)),
+                ("FPN Fusion",              _cp(dec.proj4, dec.fuse3, dec.fuse2, dec.fuse1, dec.fuse_half),
+                                            _cp(dec_f.proj4, dec_f.fuse3, dec_f.fuse2, dec_f.fuse1, dec_f.fuse_half)),
+                ("Head + Convex Upsample",  _cp(dec.head_half, dec.convex_up),
+                                            _cp(dec_f.head_half, dec_f.convex_up)),
+            ]
 
         print(f"\n  {'Component':<33s} {'Unfused':>9s}  {'Fused':>9s}  {'Share':>6s}")
         print(f"  {'─'*65}")
@@ -202,7 +216,12 @@ def _print_model_info(model, model_fused, input_size, device, skip_flops_check=F
 def main():
     parser = argparse.ArgumentParser(description='ZipDepth benchmark')
     parser.add_argument('--variant',      type=str, default='base',
-                        choices=['nano', 'small', 'base', 'large', 'xlarge'])
+                        choices=['small', 'base', 'large', 'giant', 'repvit_m0_9', 'repvit_m1_0'])
+    parser.add_argument('--context-mode', type=str, default='none',
+                        choices=['none', 'inline', 'post'],
+                        help='S2/S3 context placement for repvit_* variants (default: none)')
+    parser.add_argument('--npu',          action='store_true',
+                        help='Use NPU-compatible upsampling path')
     parser.add_argument('--global-mode',  type=str, default='balanced',
                         choices=['none', 'balanced', 'full'])
     parser.add_argument('--height',       type=int, default=384)
@@ -230,7 +249,7 @@ def main():
 
     # ── Load model ────────────────────────────────────────────────────────────
     model = create_model(variant=args.variant, global_mode=args.global_mode,
-                         upsample_unfold=True)
+                         upsample_unfold=not args.npu, context_mode=args.context_mode)
     if args.ckpt:
         print(f"Loading checkpoint: {args.ckpt}")
         ckpt = torch.load(args.ckpt, map_location='cpu', weights_only=True)
@@ -270,8 +289,9 @@ def main():
     def _run(label, m, x_in=None):
         r = _measure(m, x_in if x_in is not None else x, args.warmup, args.measure)
         results.append((label, r))
+        med_fps = 1000.0 / r['median_ms'] if r['median_ms'] > 0 else 0.0
         print(f"  {label:<40s}  {r['mean_ms']:6.2f} ± {r['std_ms']:.2f} ms"
-              f"  p95={r['p95_ms']:.2f}  {r['fps']:.1f} FPS")
+              f"  med={r['median_ms']:6.2f} ({med_fps:5.1f} FPS)  p95={r['p95_ms']:.2f}  mean_FPS={r['fps']:.1f}")
 
     print(f"\n  Latency  ({args.warmup} warmup / {args.measure} measured, IQR-filtered)")
     print(f"  {'─'*66}")
