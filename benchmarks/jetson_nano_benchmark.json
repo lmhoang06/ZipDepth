@@ -1,0 +1,75 @@
+{
+  "system": {
+    "device_model": "NVIDIA Jetson Nano Developer Kit",
+    "l4t_release": "# R32 (release), REVISION: 5.0, GCID: 25531747, BOARD: t210ref, EABI: aarch64, DATE: Fri Jan 15 22:55:35 UTC 2021",
+    "nvpmodel": "NVPM WARN: fan mode is not set! | NV Power Mode: MAXN",
+    "tensorrt_version": "7.1.3.0-1+cuda10.2",
+    "trtexec": "/usr/src/tensorrt/bin/trtexec",
+    "timestamp_utc": "2026-12-15T09:59:56Z"
+  },
+  "protocol": {
+    "warmup_ms": 5000,
+    "duration_s": 30,
+    "idle_duration_s": 10,
+    "cooldown_s": 10,
+    "interval_ms": 100,
+    "avg_runs": 50
+  },
+  "idle": {
+    "power_rail": "POM_5V_IN",
+    "num_samples": 96,
+    "power_avg_mw": 2135.61,
+    "power_avg_w": 2.136,
+    "power_max_mw": 2961.0,
+    "gpu_temp_avg_c": 32.61,
+    "gpu_temp_max_c": 33.0,
+    "ram_avg_mb": 1098.9,
+    "ram_total_mb": 3964.0
+  },
+  "results": [
+    {
+      "name": "ZipDepth-Base",
+      "engine_path": "/home/jetbot/zipdepth_base_fp16.engine",
+      "engine_size_mb": 31.48,
+      "gpu_median_ms": 74.986,
+      "gpu_mean_ms": 75.106,
+      "gpu_p99_ms": 76.594,
+      "host_median_ms": 75.225,
+      "e2e_median_ms": 75.57,
+      "fps_gpu_median": 13.34,
+      "fps_host_median": 13.29,
+      "power_rail": "POM_5V_IN",
+      "power_samples": 310,
+      "power_avg_mw": 5820.0,
+      "power_avg_w": 5.82,
+      "power_dynamic_w": 3.684,
+      "energy_total_mj_per_frame": 436.4,
+      "energy_dynamic_mj_per_frame": 276.3,
+      "gpu_temp_avg_c": 35.65,
+      "gpu_temp_max_c": 36.5,
+      "ram_avg_mb": 1902.3
+    },
+    {
+      "name": "ZipDepth-RepViT-m0.9",
+      "engine_path": "/home/jetbot/repvit_m0_9_fp16.engine",
+      "engine_size_mb": 14.33,
+      "gpu_median_ms": 99.723,
+      "gpu_mean_ms": 99.867,
+      "gpu_p99_ms": 101.515,
+      "host_median_ms": 99.961,
+      "e2e_median_ms": 101.229,
+      "fps_gpu_median": 10.03,
+      "fps_host_median": 10.0,
+      "power_rail": "POM_5V_IN",
+      "power_samples": 311,
+      "power_avg_mw": 6021.89,
+      "power_avg_w": 6.022,
+      "power_dynamic_w": 3.886,
+      "energy_total_mj_per_frame": 600.5,
+      "energy_dynamic_mj_per_frame": 387.6,
+      "gpu_temp_avg_c": 37.15,
+      "gpu_temp_max_c": 38.0,
+      "ram_avg_mb": 1904.2
+    }
+  ]
+}
